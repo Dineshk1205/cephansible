@@ -1,0 +1,14 @@
+# Ceph release used to fetch cephadm (umbrella = 21.x)
+ceph_release: umbrella
+
+# First host of the "ceph" group (sorted) bootstraps the cluster
+bootstrap_host: "{{ groups['ceph'] | sort | first }}"
+mon_ip: "{{ hostvars[bootstrap_host].ansible_host }}"
+
+# How many hosts get mon / mgr+_admin labels
+ceph_mon_count: 5
+ceph_mgr_count: 2
+
+# Expected OSDs: auto-counted from empty whole disks on every ceph host.
+# Set a number here only to override.
+ceph_expected_osds: auto

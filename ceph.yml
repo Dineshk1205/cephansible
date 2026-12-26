@@ -1,0 +1,149 @@
+# Installs a Ceph cluster with cephadm on every host in the "ceph" group.
+# No host names or IPs are hard-coded: hosts, IPs and disks come from the inventory and facts.
+# Required extra var (Ascender survey): dashboard_password
+
+- name: Prepare Ceph nodes
+  hosts: ceph
+  become: true
+  tasks:
+    - name: Install packages
+      ansible.builtin.dnf:
+        name: [podman, lvm2, chrony, python3]
+        state: present
+
+    - name: Start chrony
+      ansible.builtin.service:
+        name: chronyd
+        state: started
+        enabled: true
+
+    - name: Stop firewalld (lab only)
+      ansible.builtin.service:
+        name: firewalld
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Download cephadm
+      ansible.builtin.get_url:
+        url: "https://download.ceph.com/rpm-{{ ceph_release }}/el9/noarch/cephadm"
+        dest: /usr/sbin/cephadm
+        mode: "0755"
+
+    - name: Count empty whole disks on this host (OSD candidates)
+      ansible.builtin.set_fact:
+        empty_disks: >-
+          {{ ansible_devices | dict2items
+             | selectattr('key', 'match', '^(sd|vd|xvd|nvme)')
+             | selectattr('value.partitions', 'equalto', {})
+             | selectattr('value.holders', 'equalto', [])
+             | map(attribute='key') | list }}
+
+- name: Bootstrap the first node
+  hosts: ceph
+  become: true
+  tasks:
+    - name: Bootstrap and read cluster key
+      when: inventory_hostname == bootstrap_host
+      block:
+        - name: Bootstrap cluster
+          ansible.builtin.command: >
+            cephadm bootstrap --mon-ip {{ mon_ip }}
+            --initial-dashboard-user admin
+            --initial-dashboard-password {{ dashboard_password }}
+            --dashboard-password-noupdate
+            {{ '--single-host-defaults' if groups['ceph'] | length == 1 else '' }}
+          args:
+            creates: /etc/ceph/ceph.conf
+          no_log: true
+
+        - name: Read cluster SSH key
+          ansible.builtin.slurp:
+            src: /etc/ceph/ceph.pub
+          register: ceph_pub
+
+- name: Trust the cluster key on all nodes
+  hosts: ceph
+  become: true
+  tasks:
+    - name: Add key for root
+      ansible.builtin.lineinfile:
+        path: /root/.ssh/authorized_keys
+        line: "{{ hostvars[bootstrap_host].ceph_pub.content | b64decode | trim }}"
+        create: true
+        mode: "0600"
+
+- name: Apply cluster layout and show status
+  hosts: ceph
+  become: true
+  tasks:
+    - name: Layout and status (bootstrap host only)
+      when: inventory_hostname == bootstrap_host
+      block:
+        - name: Write cluster spec
+          ansible.builtin.copy:
+            dest: /root/cluster.yaml
+            mode: "0644"
+            content: |
+              {% for h in groups['ceph'] | sort %}
+              service_type: host
+              hostname: {{ hostvars[h].ansible_nodename }}
+              addr: {{ hostvars[h].ansible_host }}
+              labels:
+                - osd
+              {% if loop.index <= ceph_mon_count | int %}
+                - mon
+              {% endif %}
+              {% if loop.index <= ceph_mgr_count | int %}
+                - mgr
+                - _admin
+              {% endif %}
+              ---
+              {% endfor %}
+              service_type: mon
+              placement:
+                label: mon
+              ---
+              service_type: mgr
+              placement:
+                label: mgr
+              ---
+              service_type: osd
+              service_id: all-empty-disks
+              placement:
+                label: osd
+              spec:
+                data_devices:
+                  all: true
+
+        - name: Apply spec
+          ansible.builtin.command: cephadm shell -m /root/cluster.yaml -- ceph orch apply -i /mnt/cluster.yaml
+          changed_when: false
+
+        - name: Work out how many OSDs to expect
+          ansible.builtin.set_fact:
+            osd_target: >-
+              {{ (groups['ceph'] | map('extract', hostvars, 'empty_disks') | map('length') | sum)
+                 if ceph_expected_osds | string == 'auto' else ceph_expected_osds | int }}
+
+        - name: Show expected OSDs
+          ansible.builtin.debug:
+            msg: "Expecting {{ osd_target }} OSDs across {{ groups['ceph'] | length }} hosts"
+
+        - name: Wait until all OSDs are up
+          ansible.builtin.command: cephadm shell -- ceph osd stat -f json
+          register: osd
+          until: (osd.stdout | from_json).num_up_osds | int >= osd_target | int
+          retries: 45
+          delay: 20
+          changed_when: false
+
+        - name: Cluster status
+          ansible.builtin.command: "cephadm shell -- {{ item }}"
+          loop: ["ceph -s", "ceph orch host ls", "ceph osd tree", "ceph orch ls"]
+          register: st
+          changed_when: false
+
+        - name: Print status
+          ansible.builtin.debug:
+            msg: "{{ st.results | map(attribute='stdout_lines') | list }}"
