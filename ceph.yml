@@ -3,7 +3,7 @@
 # Required extra var (Ascender survey): dashboard_password
 
 - name: Prepare Ceph nodes
-  hosts: ceph
+  hosts: "{{ ceph_group | default('ceph') }}"
   become: true
   tasks:
     - name: Install packages
@@ -40,7 +40,7 @@
              | map(attribute='key') | list }}
 
 - name: Bootstrap the first node
-  hosts: ceph
+  hosts: "{{ ceph_group | default('ceph') }}"
   become: true
   tasks:
     - name: Bootstrap and read cluster key
@@ -49,13 +49,21 @@
         - name: Bootstrap cluster
           ansible.builtin.command: >
             cephadm bootstrap --mon-ip {{ mon_ip }}
+            --allow-fqdn-hostname
             --initial-dashboard-user admin
             --initial-dashboard-password {{ dashboard_password }}
             --dashboard-password-noupdate
-            {{ '--single-host-defaults' if groups['ceph'] | length == 1 else '' }}
+            {{ '--single-host-defaults' if groups[ceph_group | default('ceph')] | length == 1 else '' }}
           args:
             creates: /etc/ceph/ceph.conf
+          register: bootstrap
+          failed_when: false
           no_log: true
+
+        - name: Show bootstrap error (password hidden)
+          ansible.builtin.fail:
+            msg: "{{ (bootstrap.stderr_lines | default([]))[-25:] | map('replace', dashboard_password, '********') | list }}"
+          when: bootstrap.rc is defined and bootstrap.rc != 0
 
         - name: Read cluster SSH key
           ansible.builtin.slurp:
@@ -63,7 +71,7 @@
           register: ceph_pub
 
 - name: Trust the cluster key on all nodes
-  hosts: ceph
+  hosts: "{{ ceph_group | default('ceph') }}"
   become: true
   tasks:
     - name: Add key for root
@@ -74,7 +82,7 @@
         mode: "0600"
 
 - name: Apply cluster layout and show status
-  hosts: ceph
+  hosts: "{{ ceph_group | default('ceph') }}"
   become: true
   tasks:
     - name: Layout and status (bootstrap host only)
@@ -85,7 +93,7 @@
             dest: /root/cluster.yaml
             mode: "0644"
             content: |
-              {% for h in groups['ceph'] | sort %}
+              {% for h in groups[ceph_group | default('ceph')] | sort %}
               service_type: host
               hostname: {{ hostvars[h].ansible_nodename }}
               addr: {{ hostvars[h].ansible_host }}
@@ -123,12 +131,12 @@
         - name: Work out how many OSDs to expect
           ansible.builtin.set_fact:
             osd_target: >-
-              {{ (groups['ceph'] | map('extract', hostvars, 'empty_disks') | map('length') | sum)
+              {{ (groups[ceph_group | default('ceph')] | map('extract', hostvars, 'empty_disks') | map('length') | sum)
                  if ceph_expected_osds | string == 'auto' else ceph_expected_osds | int }}
 
         - name: Show expected OSDs
           ansible.builtin.debug:
-            msg: "Expecting {{ osd_target }} OSDs across {{ groups['ceph'] | length }} hosts"
+            msg: "Expecting {{ osd_target }} OSDs across {{ groups[ceph_group | default('ceph')] | length }} hosts"
 
         - name: Wait until all OSDs are up
           ansible.builtin.command: cephadm shell -- ceph osd stat -f json
