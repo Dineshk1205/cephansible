@@ -7,7 +7,6 @@
 #                     ceph_ip              (per-host IP override; default: IP of the default route)
 #                     ceph_mon_count       (default: 5)
 #                     ceph_mgr_count       (default: 2)
-#                     ceph_expected_osds   (default: count of empty whole disks)
 
 - name: 1. Prepare all Ceph hosts
   hosts: ceph
@@ -37,17 +36,11 @@
         dest: /usr/sbin/cephadm
         mode: "0755"
 
-    - name: Record this host's name, IP, empty disks and the bootstrap host
+    - name: Record this host's name, IP and the bootstrap host
       ansible.builtin.set_fact:
         node_name: "{{ ansible_nodename }}"
         node_ip: "{{ ceph_ip | default(ansible_default_ipv4.address) }}"
         bootstrap_host: "{{ ansible_play_hosts_all | sort | first }}"
-        osd_disks: >-
-          {{ ansible_devices | dict2items
-             | selectattr('key', 'match', '^(sd|vd|xvd|nvme)')
-             | selectattr('value.partitions', 'equalto', {})
-             | selectattr('value.holders', 'equalto', [])
-             | map(attribute='key') | list }}
 
 - name: 2. Bootstrap the cluster on the first host
   hosts: ceph
@@ -148,20 +141,25 @@
             argv: [cephadm, shell, --mount, "/root/cluster.yaml:/mnt/cluster.yaml", --, ceph, orch, apply, -i, /mnt/cluster.yaml]
           changed_when: false
 
-        - name: Work out how many OSDs to expect
-          ansible.builtin.set_fact:
-            osd_target: >-
-              {{ ceph_expected_osds | default(ansible_play_hosts_all | map('extract', hostvars, 'osd_disks') | map('length') | sum) | int }}
+        - name: Wait until every usable disk has become an OSD (orchestrator view)
+          ansible.builtin.command:
+            argv: [cephadm, shell, --, ceph, orch, device, ls, --refresh, --format, json]
+          register: devices
+          until: >-
+            (devices.stdout | from_json | map(attribute='devices') | flatten
+             | selectattr('available') | list | length) == 0
+          retries: 60
+          delay: 20
+          changed_when: false
 
-        - name: Show the target
-          ansible.builtin.debug:
-            msg: "Expecting {{ osd_target }} OSDs on {{ ansible_play_hosts_all | length }} hosts"
-
-        - name: Wait until all OSDs are up
+        - name: Wait until all OSDs are up and in
           ansible.builtin.command:
             argv: [cephadm, shell, --, ceph, osd, stat, -f, json]
           register: osd_stat
-          until: (osd_stat.stdout | from_json).num_up_osds | int >= osd_target | int
+          until: >-
+            (osd_stat.stdout | from_json).num_osds | int > 0 and
+            (osd_stat.stdout | from_json).num_up_osds == (osd_stat.stdout | from_json).num_osds and
+            (osd_stat.stdout | from_json).num_in_osds == (osd_stat.stdout | from_json).num_osds
           retries: 60
           delay: 20
           changed_when: false
