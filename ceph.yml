@@ -164,6 +164,31 @@
           delay: 20
           changed_when: false
 
+        - name: Make sure the dashboard admin user matches the survey password
+          no_log: true
+          block:
+            - name: Write the password to a temporary file
+              ansible.builtin.copy:
+                dest: /root/.dashboard_pw
+                content: "{{ dashboard_password }}"
+                mode: "0600"
+
+            - name: Set the dashboard admin password
+              ansible.builtin.command:
+                argv: [cephadm, shell, --mount, "/root/.dashboard_pw:/mnt/dashboard_pw", --,
+                       ceph, dashboard, ac-user-set-password, admin, -i, /mnt/dashboard_pw, --force-password]
+              changed_when: false
+
+            - name: Make sure the admin user is enabled (not locked)
+              ansible.builtin.command:
+                argv: [cephadm, shell, --, ceph, dashboard, ac-user-enable, admin]
+              changed_when: false
+          always:
+            - name: Remove the temporary password file
+              ansible.builtin.file:
+                path: /root/.dashboard_pw
+                state: absent
+
         - name: Collect cluster status
           ansible.builtin.command:
             argv: "{{ ['cephadm', 'shell', '--'] + item.split() }}"
