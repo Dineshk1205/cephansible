@@ -100,25 +100,47 @@
     - name: Cluster layout
       when: inventory_hostname == bootstrap_host
       block:
-        - name: Write the cluster spec (one host block per inventory host)
+        - name: Read the hosts Ceph already knows about
+          ansible.builtin.command:
+            argv: [cephadm, shell, --, ceph, orch, host, ls, --format, json]
+          register: orch_hosts
+          changed_when: false
+
+        - name: Write the cluster spec (only hosts that are new or not yet configured)
           ansible.builtin.copy:
             dest: /root/cluster.yaml
             mode: "0644"
             content: |
+              {% set mon_max = ceph_mon_count | default(5) | int %}
+              {% set mgr_max = ceph_mgr_count | default(2) | int %}
+              {% set known = {} %}
+              {% for x in orch_hosts.stdout | from_json %}
+              {% set _ = known.update({x.hostname: x.labels}) %}
+              {% endfor %}
+              {% set ns = namespace(mon=0, mgr=0) %}
+              {% for lbls in known.values() %}
+              {% if 'mon' in lbls %}{% set ns.mon = ns.mon + 1 %}{% endif %}
+              {% if 'mgr' in lbls %}{% set ns.mgr = ns.mgr + 1 %}{% endif %}
+              {% endfor %}
               {% for h in ansible_play_hosts_all | sort %}
+              {% set name = hostvars[h].node_name %}
+              {% set have = known.get(name, []) %}
+              {% if 'osd' not in have %}
+              {% set labels = have | list %}
+              {% set _ = labels.append('osd') %}
+              {% if 'mon' not in labels and ns.mon < mon_max %}
+              {% set _ = labels.append('mon') %}{% set ns.mon = ns.mon + 1 %}
+              {% endif %}
+              {% if 'mgr' not in labels and ns.mgr < mgr_max %}
+              {% set _ = labels.append('mgr') %}{% set ns.mgr = ns.mgr + 1 %}
+              {% if '_admin' not in labels %}{% set _ = labels.append('_admin') %}{% endif %}
+              {% endif %}
               service_type: host
-              hostname: {{ hostvars[h].node_name }}
+              hostname: {{ name }}
               addr: {{ hostvars[h].node_ip }}
-              labels:
-                - osd
-              {% if loop.index <= ceph_mon_count | default(5) | int %}
-                - mon
-              {% endif %}
-              {% if loop.index <= ceph_mgr_count | default(2) | int %}
-                - mgr
-                - _admin
-              {% endif %}
+              labels: {{ labels | to_json }}
               ---
+              {% endif %}
               {% endfor %}
               service_type: mon
               placement:
@@ -135,6 +157,17 @@
               spec:
                 data_devices:
                   all: true
+
+        - name: Show what will be added
+          ansible.builtin.command:
+            argv: [grep, -E, "^(hostname|labels):", /root/cluster.yaml]
+          register: spec_hosts
+          changed_when: false
+          failed_when: false
+
+        - name: Print hosts being added
+          ansible.builtin.debug:
+            msg: "{{ spec_hosts.stdout_lines if spec_hosts.stdout_lines else ['No new hosts - cluster already has every host in the ceph group'] }}"
 
         - name: Apply the cluster spec
           ansible.builtin.command:
